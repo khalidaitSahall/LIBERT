@@ -1,0 +1,705 @@
+<!DOCTYPE html>
+<html lang="ar">
+<head>
+<meta charset="UTF-8">
+<title>Sample Office</title>
+<script>
+window.onerror=function(m){
+  var v=document.getElementById("view");
+  if(v)v.innerHTML='<div id="msg">Error: '+m+'</div>';
+};
+</script>
+<style>
+*{box-sizing:border-box}
+:root{--bg:#f0f0f0;--bar:#ddd;--text:#111;--view:#fff;--view-text:#000;--border:#bbb;--head:#eee}
+body.dark{--bg:#1e1e1e;--bar:#2d2d2d;--text:#eee;--view:#252526;--view-text:#eee;--border:#444;--head:#333}
+body{margin:0;background:var(--bg);color:var(--text);font-family:sans-serif}
+#bar,#tools{padding:6px;background:var(--bar);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+#tools{display:none;border-top:1px solid var(--border)}
+button{padding:5px 10px;cursor:pointer}
+#nameInput{width:130px;padding:5px}
+#name{opacity:.7}
+#view{height:calc(100vh - 50px);overflow:auto;background:var(--view);color:var(--view-text)}
+table{border-collapse:collapse}
+td{border:1px solid var(--border);padding:0}
+td input{border:0;outline:0;padding:6px;width:130px;font-size:14px;background:var(--view);color:var(--view-text)}
+td.head{background:var(--head);text-align:center;padding:4px;font-weight:bold;min-width:40px}
+#doc{padding:40px;max-width:800px;margin:auto;min-height:100%;outline:0;line-height:1.7}
+#txt{width:100%;height:100%;border:0;outline:0;resize:none;padding:16px;
+  background:var(--view);color:var(--view-text);font:15px/1.6 Consolas,monospace}
+#mdwrap{display:flex;height:100%}
+#mdwrap textarea{flex:1;border:0;outline:0;resize:none;padding:16px;
+  background:var(--view);color:var(--view-text);font:15px/1.6 Consolas,monospace}
+#preview{flex:1;overflow:auto;padding:16px;border-left:1px solid var(--border);line-height:1.7}
+#preview code{background:var(--head);padding:2px 5px}
+#preview pre{background:var(--head);padding:12px;overflow:auto}
+iframe{width:100%;height:100%;border:0}
+#msg{padding:40px;text-align:center;opacity:.6}
+</style>
+</head>
+<body>
+<div id="bar">
+  <button onclick="openFile()">Open</button>
+  <input id="nameInput" value="untitled">
+  <span>New:</span>
+  <button onclick="newFile('xlsx')">Excel</button>
+  <button onclick="newFile('docx')">Word</button>
+  <button onclick="newFile('md')">Markdown</button>
+  <button onclick="newFile('txt')">TXT</button>
+  <button onclick="newFile('csv')">CSV</button>
+  <button onclick="newFile('pdf')">PDF</button>
+  <button onclick="saveFile(false)">Save</button>
+  <button onclick="saveFile(true)">Save As</button>
+  <button onclick="renameFile()">Rename</button>
+  <button onclick="toggleDark()" id="darkBtn">Dark</button>
+  <span id="name">no file</span>
+</div>
+<div id="tools"></div>
+<div id="view"><div id="msg">Write a name above, then click Excel / Word / Markdown / TXT / CSV / PDF</div></div>
+
+<script>
+var mode=null,fileName="untitled",rowsN=25,colsN=10;
+var selectedCell=null,pdfColor="#000000",pdfBg="#ffffff",fileHandle=null;
+var view=document.getElementById("view");
+var nameEl=document.getElementById("name");
+var tools=document.getElementById("tools");
+var enc=new TextEncoder(),dec=new TextDecoder();
+function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;")
+  .replace(/>/g,"&gt;").replace(/"/g,"&quot;")}
+
+function toggleDark(){
+  document.body.classList.toggle("dark");
+  var d=document.body.classList.contains("dark");
+  try{localStorage.setItem("theme",d?"dark":"light")}catch(e){}
+  document.getElementById("darkBtn").textContent=d?"Light":"Dark";
+}
+try{
+  if(localStorage.getItem("theme")==="dark"){
+    document.body.classList.add("dark");
+    document.getElementById("darkBtn").textContent="Light";
+  }
+}catch(e){}
+function setTools(html){
+  tools.innerHTML=html;
+  tools.style.display=html?"flex":"none";
+  view.style.height=html?"calc(100vh - 92px)":"calc(100vh - 50px)";
+}
+
+/* ===== ZIP ===== */
+async function unzip(buf){
+  var v=new DataView(buf),u=new Uint8Array(buf),files={},eocd=-1;
+  for(var i=buf.byteLength-22;i>=0;i--)
+    if(v.getUint32(i,true)===0x06054b50){eocd=i;break}
+  if(eocd<0)throw "Not a ZIP file";
+  var count=v.getUint16(eocd+10,true),off=v.getUint32(eocd+16,true);
+  for(var n=0;n<count;n++){
+    var method=v.getUint16(off+10,true),size=v.getUint32(off+20,true);
+    var nlen=v.getUint16(off+28,true),elen=v.getUint16(off+30,true),clen=v.getUint16(off+32,true);
+    var name=dec.decode(u.slice(off+46,off+46+nlen));
+    var local=v.getUint32(off+42,true);
+    var ln=v.getUint16(local+26,true),le=v.getUint16(local+28,true);
+    var data=u.slice(local+30+ln+le,local+30+ln+le+size);
+    if(method===0)files[name]=data;
+    else if(method===8){
+      var ds=new DecompressionStream("deflate-raw");
+      files[name]=new Uint8Array(await new Response(
+        new Blob([data]).stream().pipeThrough(ds)).arrayBuffer());
+    }
+    off+=46+nlen+elen+clen;
+  }
+  return files;
+}
+var crcTable=(function(){var t=[];for(var n=0;n<256;n++){var c=n;
+  for(var k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c}return t})();
+function crc32(u){var c=0xFFFFFFFF;
+  for(var i=0;i<u.length;i++)c=crcTable[(c^u[i])&255]^(c>>>8);
+  return (c^0xFFFFFFFF)>>>0}
+function zip(files){
+  var parts=[],central=[],offset=0;
+  Object.keys(files).forEach(function(name){
+    var nb=enc.encode(name),data=enc.encode(files[name]),crc=crc32(data);
+    var h=new DataView(new ArrayBuffer(30));
+    h.setUint32(0,0x04034b50,true);h.setUint16(4,20,true);
+    h.setUint32(14,crc,true);h.setUint32(18,data.length,true);
+    h.setUint32(22,data.length,true);h.setUint16(26,nb.length,true);
+    parts.push(new Uint8Array(h.buffer),nb,data);
+    var c=new DataView(new ArrayBuffer(46));
+    c.setUint32(0,0x02014b50,true);c.setUint16(4,20,true);c.setUint16(6,20,true);
+    c.setUint32(16,crc,true);c.setUint32(20,data.length,true);
+    c.setUint32(24,data.length,true);c.setUint16(28,nb.length,true);
+    c.setUint32(42,offset,true);
+    central.push(new Uint8Array(c.buffer),nb);
+    offset+=30+nb.length+data.length;
+  });
+  var cSize=0;central.forEach(function(b){cSize+=b.length});
+  var e=new DataView(new ArrayBuffer(22));
+  e.setUint32(0,0x06054b50,true);
+  e.setUint16(8,Object.keys(files).length,true);
+  e.setUint16(10,Object.keys(files).length,true);
+  e.setUint32(12,cSize,true);e.setUint32(16,offset,true);
+  return new Blob(parts.concat(central,[new Uint8Array(e.buffer)]),
+    {type:"application/zip"});
+}
+
+/* ===== Excel / CSV ===== */
+function colName(n){var s="";n++;while(n){s=String.fromCharCode(65+(n-1)%26)+s;n=Math.floor((n-1)/26)}return s}
+function colNum(s){var c=0;for(var i=0;i<s.length;i++)c=c*26+(s.charCodeAt(i)-64);return c-1}
+function cellVal(r,c){
+  var inp=document.querySelector('input[data-r="'+r+'"][data-c="'+c+'"]');
+  if(!inp)return 0;
+  var raw=inp.dataset.f||inp.value;
+  if(raw.charAt(0)==="=")return evalFormula(raw);
+  return parseFloat(raw)||0;
+}
+function evalFormula(f){
+  try{
+    var expr=f.slice(1).toUpperCase();
+    expr=expr.replace(/(SUM|AVERAGE|MIN|MAX|COUNT)\(([A-Z]+\d+):([A-Z]+\d+)\)/g,
+      function(m,fn,a,b){
+        var A=a.match(/([A-Z]+)(\d+)/),B=b.match(/([A-Z]+)(\d+)/),vals=[];
+        for(var r=+A[2]-1;r<=+B[2]-1;r++)
+          for(var c=colNum(A[1]);c<=colNum(B[1]);c++)vals.push(cellVal(r,c));
+        var sum=vals.reduce(function(x,y){return x+y},0);
+        if(fn==="SUM")return sum;
+        if(fn==="AVERAGE")return sum/vals.length;
+        if(fn==="MIN")return Math.min.apply(null,vals);
+        if(fn==="MAX")return Math.max.apply(null,vals);
+        return vals.length;
+      });
+    expr=expr.replace(/([A-Z]+)(\d+)/g,function(m,c,r){
+      return cellVal(+r-1,colNum(c))});
+    if(!/^[0-9+\-*/(). ]+$/.test(expr))return 0;
+    return Function("return ("+expr+")")();
+  }catch(e){return 0}
+}
+function refreshCells(){
+  document.querySelectorAll("td input").forEach(function(inp){
+    if(inp.dataset.f&&document.activeElement!==inp)
+      inp.value=evalFormula(inp.dataset.f);
+  });
+}
+function renderTable(data,styles){
+  styles=styles||{};
+  var h="<table><tr><td class='head'></td>",r,c;
+  for(c=0;c<colsN;c++)h+="<td class='head'>"+colName(c)+"</td>";
+  h+="</tr>";
+  for(r=0;r<rowsN;r++){
+    h+="<tr><td class='head'>"+(r+1)+"</td>";
+    for(c=0;c<colsN;c++){
+      var v=data[r+","+c]||"",st=styles[r+","+c]||{};
+      var css=(st.bg?"background:"+st.bg+";":"")+(st.fg?"color:"+st.fg+";":"");
+      h+='<td><input data-r="'+r+'" data-c="'+c+'"'+
+        (String(v).charAt(0)==="="?' data-f="'+esc(v)+'"':"")+
+        (st.bg?' data-bg="'+st.bg+'"':"")+
+        (st.fg?' data-fg="'+st.fg+'"':"")+
+        ' style="'+css+'" value="'+esc(v)+'"></td>';
+    }
+    h+="</tr>";
+  }
+  view.innerHTML=h+"</table>";
+  document.querySelectorAll("td input").forEach(function(inp){
+    inp.addEventListener("focus",function(){
+      selectedCell=inp;
+      if(inp.dataset.f)inp.value=inp.dataset.f;
+    });
+    inp.addEventListener("blur",function(){
+      if(inp.value.charAt(0)==="=")inp.dataset.f=inp.value;
+      else delete inp.dataset.f;
+      refreshCells();
+    });
+    inp.addEventListener("keydown",function(e){
+      var r=+inp.dataset.r,c=+inp.dataset.c;
+      if(e.key==="Enter"||e.key==="ArrowDown")r++;
+      else if(e.key==="ArrowUp")r--;
+      else if(e.key==="ArrowRight"&&inp.selectionStart===inp.value.length)c++;
+      else if(e.key==="ArrowLeft"&&inp.selectionStart===0)c--;
+      else return;
+      e.preventDefault();
+      var next=document.querySelector(
+        'input[data-r="'+r+'"][data-c="'+c+'"]');
+      if(next)next.focus();
+    });
+  });
+  refreshCells();
+  setTools(
+    '<button onclick="rowsN+=10;keepTable()">+ Rows</button>'+
+    '<button onclick="colsN+=5;keepTable()">+ Columns</button>'+
+    '<label>Cell <input type="color" value="#ffff00" onchange="paintCell(\'bg\',this.value)"></label>'+
+    '<label>Text <input type="color" value="#ff0000" onchange="paintCell(\'fg\',this.value)"></label>'+
+    '<button onclick="paintCell(\'clear\',\'\')">Clear color</button>'+
+    '<button onclick="drawChart()">Chart</button>'+
+    '<span>=SUM(A1:A5) =AVERAGE(A1:B3)</span>');
+}
+function paintCell(kind,color){
+  if(!selectedCell)return;
+  if(kind==="bg"){selectedCell.dataset.bg=color;selectedCell.style.background=color}
+  else if(kind==="fg"){selectedCell.dataset.fg=color;selectedCell.style.color=color}
+  else{delete selectedCell.dataset.bg;delete selectedCell.dataset.fg;
+    selectedCell.style.background="";selectedCell.style.color=""}
+  selectedCell.focus();
+}
+function keepTable(){
+  var data={},styles={};
+  document.querySelectorAll("td input").forEach(function(i){
+    var k=i.dataset.r+","+i.dataset.c,v=i.dataset.f||i.value;
+    if(v)data[k]=v;
+    if(i.dataset.bg||i.dataset.fg)
+      styles[k]={bg:i.dataset.bg,fg:i.dataset.fg};
+  });
+  renderTable(data,styles);
+}
+function drawChart(){
+  var range=window.prompt("Range, example A1:B5","A1:B5");
+  if(!range)return;
+  var m=range.toUpperCase().match(/([A-Z]+)(\d+):([A-Z]+)(\d+)/);
+  if(!m)return;
+  var labels=[],values=[],r;
+  for(r=+m[2]-1;r<=+m[4]-1;r++){
+    var inp=document.querySelector(
+      'input[data-r="'+r+'"][data-c="'+colNum(m[1])+'"]');
+    labels.push(inp?inp.value:r+1);
+    values.push(cellVal(r,colNum(m[3])));
+  }
+  var old=document.getElementById("chartBox");
+  if(old)old.remove();
+  var box=document.createElement("div");box.id="chartBox";
+  box.style.cssText="position:fixed;inset:10%;background:var(--view);"+
+    "color:var(--view-text);border:1px solid var(--border);padding:16px;z-index:20";
+  box.innerHTML='<button onclick="this.parentNode.remove()">Close</button>'+
+    '<canvas width="700" height="380" style="width:100%"></canvas>';
+  document.body.appendChild(box);
+  var ctx=box.querySelector("canvas").getContext("2d");
+  var max=Math.max.apply(null,values.concat([1]));
+  var bw=600/values.length;
+  var colors=["#4a90d9","#e67e22","#2ecc71","#e74c3c","#9b59b6"];
+  values.forEach(function(v,i){
+    var h=v/max*300;
+    ctx.fillStyle=colors[i%5];
+    ctx.fillRect(50+i*bw,340-h,bw-14,h);
+    ctx.fillStyle="#888";
+    ctx.fillText(labels[i],50+i*bw,360);
+    ctx.fillText(v,50+i*bw,330-h);
+  });
+}
+async function readExcel(buf){
+  var f=await unzip(buf),data={},styles={},shared=[];
+  var fontColors=[],fillColors=[],xfs=[];
+  function argb(s){return s&&s.length===8?"#"+s.slice(2).toLowerCase():""}
+  if(f["xl/styles.xml"]){
+    var sd=new DOMParser().parseFromString(
+      dec.decode(f["xl/styles.xml"]),"text/xml");
+    var fontsEl=sd.getElementsByTagName("fonts")[0];
+    if(fontsEl)fontColors=Array.from(
+      fontsEl.getElementsByTagName("font")).map(function(fn){
+        var col=fn.getElementsByTagName("color")[0];
+        return argb(col?col.getAttribute("rgb"):"");
+      });
+    var fillsEl=sd.getElementsByTagName("fills")[0];
+    if(fillsEl)fillColors=Array.from(
+      fillsEl.getElementsByTagName("fill")).map(function(fl){
+        var fg=fl.getElementsByTagName("fgColor")[0];
+        return argb(fg?fg.getAttribute("rgb"):"");
+      });
+    var xfsEl=sd.getElementsByTagName("cellXfs")[0];
+    if(xfsEl)xfs=Array.from(xfsEl.getElementsByTagName("xf"))
+      .map(function(xf){return{
+        font:+xf.getAttribute("fontId")||0,
+        fill:+xf.getAttribute("fillId")||0}});
+  }
+  if(f["xl/sharedStrings.xml"]){
+    var d0=new DOMParser().parseFromString(
+      dec.decode(f["xl/sharedStrings.xml"]),"text/xml");
+    shared=Array.from(d0.getElementsByTagName("si")).map(function(si){
+      return Array.from(si.getElementsByTagName("t"))
+        .map(function(t){return t.textContent}).join("");
+    });
+  }
+  var sn=Object.keys(f).filter(function(k){
+    return /^xl\/worksheets\/sheet\d+\.xml$/.test(k)})[0];
+  var d=new DOMParser().parseFromString(dec.decode(f[sn]),"text/xml");
+  rowsN=25;colsN=10;
+  Array.from(d.getElementsByTagName("c")).forEach(function(cell){
+    var m=(cell.getAttribute("r")||"").match(/([A-Z]+)(\d+)/);
+    if(!m)return;
+    var c=colNum(m[1]),r=+m[2]-1;
+    rowsN=Math.max(rowsN,r+5);colsN=Math.max(colsN,c+3);
+    var t=cell.getAttribute("t");
+    var fEl=cell.getElementsByTagName("f")[0];
+    var vEl=cell.getElementsByTagName("v")[0];
+    var tEl=cell.getElementsByTagName("t")[0];
+    var formula=fEl?fEl.textContent:"";
+    var v=vEl?vEl.textContent:"";
+    var is=tEl?tEl.textContent:"";
+    data[r+","+c]=formula?"="+formula:
+      t==="s"?(shared[+v]||""):t==="inlineStr"?is:v;
+    var sIdx=cell.getAttribute("s");
+    if(sIdx!==null&&xfs[+sIdx]){
+      var xf=xfs[+sIdx],st={};
+      if(fillColors[xf.fill])st.bg=fillColors[xf.fill];
+      if(fontColors[xf.font])st.fg=fontColors[xf.font];
+      if(st.bg||st.fg)styles[r+","+c]=st;
+    }
+  });
+  renderTable(data,styles);
+}
+function makeExcel(){
+  var fonts=[""],fills=["",""],fontId={"":0},fillId={"":0};
+  var combos=[],comboId={};
+  function styleIndex(bg,fg){
+    bg=bg||"";fg=fg||"";
+    if(!bg&&!fg)return 0;
+    if(!(fg in fontId)){fontId[fg]=fonts.length;fonts.push(fg)}
+    if(!(bg in fillId)){fillId[bg]=fills.length;fills.push(bg)}
+    var key=fontId[fg]+","+fillId[bg];
+    if(!(key in comboId)){comboId[key]=combos.length+1;combos.push(key)}
+    return comboId[key];
+  }
+  var byRow={};
+  document.querySelectorAll("td input").forEach(function(inp){
+    var val=(inp.dataset.f||inp.value).trim();
+    var bg=inp.dataset.bg||"",fg=inp.dataset.fg||"";
+    if(!val&&!bg&&!fg)return;
+    var r=+inp.dataset.r,c=+inp.dataset.c,ref=colName(c)+(r+1);
+    var s=styleIndex(bg,fg);
+    var sattr=s?' s="'+s+'"':"";
+    var cell;
+    if(val.charAt(0)==="=")
+      cell='<c r="'+ref+'"'+sattr+'><f>'+esc(val.slice(1))+
+        '</f><v>'+evalFormula(val)+'</v></c>';
+    else if(val&&isNaN(val))
+      cell='<c r="'+ref+'"'+sattr+' t="inlineStr"><is><t>'+
+        esc(val)+'</t></is></c>';
+    else if(val)cell='<c r="'+ref+'"'+sattr+'><v>'+val+'</v></c>';
+    else cell='<c r="'+ref+'"'+sattr+'/>';
+    if(!byRow[r+1])byRow[r+1]=[];
+    byRow[r+1].push(cell);
+  });
+  function argb(h){return "FF"+h.slice(1).toUpperCase()}
+  var fontsXml=fonts.map(function(fg){return fg?
+    '<font><sz val="11"/><color rgb="'+argb(fg)+'"/><name val="Calibri"/></font>':
+    '<font><sz val="11"/><name val="Calibri"/></font>'}).join("");
+  var fillsXml=fills.map(function(bg,i){
+    if(i===0)return '<fill><patternFill patternType="none"/></fill>';
+    if(i===1)return '<fill><patternFill patternType="gray125"/></fill>';
+    return '<fill><patternFill patternType="solid"><fgColor rgb="'+
+      argb(bg)+'"/><bgColor rgb="'+argb(bg)+'"/></patternFill></fill>';
+  }).join("");
+  var xfsXml='<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>'+
+    combos.map(function(key){
+      var p=key.split(",");
+      return '<xf numFmtId="0" fontId="'+p[0]+'" fillId="'+p[1]+
+        '" borderId="0" applyFont="1" applyFill="1"/>';
+    }).join("");
+  var stylesXml='<?xml version="1.0"?>'+
+    '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'+
+    '<fonts count="'+fonts.length+'">'+fontsXml+'</fonts>'+
+    '<fills count="'+fills.length+'">'+fillsXml+'</fills>'+
+    '<borders count="1"><border/></borders>'+
+    '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'+
+    '<cellXfs count="'+(combos.length+1)+'">'+xfsXml+'</cellXfs></styleSheet>';
+  var rows=Object.keys(byRow).map(function(r){
+    return '<row r="'+r+'">'+byRow[r].join("")+'</row>'}).join("");
+  return zip({
+    "[Content_Types].xml":'<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
+    "_rels/.rels":'<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+    "xl/workbook.xml":'<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    "xl/_rels/workbook.xml.rels":'<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
+    "xl/styles.xml":stylesXml,
+    "xl/worksheets/sheet1.xml":'<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'+rows+'</sheetData></worksheet>'
+  });
+}
+function readCSV(text){
+  var data={};rowsN=25;colsN=10;
+  text.split(/\r?\n/).forEach(function(line,r){
+    line.split(",").forEach(function(v,c){
+      data[r+","+c]=v.replace(/^"|"$/g,"");
+      rowsN=Math.max(rowsN,r+5);colsN=Math.max(colsN,c+3);
+    });
+  });
+  renderTable(data);
+}
+function makeCSV(){
+  var maxR=0,maxC=0,cells={};
+  document.querySelectorAll("td input").forEach(function(i){
+    var v=(i.dataset.f||i.value).trim();if(!v)return;
+    cells[i.dataset.r+","+i.dataset.c]=v;
+    maxR=Math.max(maxR,+i.dataset.r);
+    maxC=Math.max(maxC,+i.dataset.c);
+  });
+  var out=[],r,c;
+  for(r=0;r<=maxR;r++){
+    var row=[];
+    for(c=0;c<=maxC;c++){
+      var v=cells[r+","+c]||"";
+      if(v.charAt(0)==="=")v=evalFormula(v);
+      row.push(String(v).indexOf(",")>=0?'"'+v+'"':v);
+    }
+    out.push(row.join(","));
+  }
+  return new Blob([out.join("\n")],{type:"text/csv"});
+}
+
+/* ===== Word ===== */
+function wordTools(){
+  setTools(
+    '<button onclick="fmt(\'bold\')"><b>B</b></button>'+
+    '<button onclick="fmt(\'italic\')"><i>I</i></button>'+
+    '<button onclick="fmt(\'underline\')"><u>U</u></button>'+
+    '<button onclick="fmt(\'strikeThrough\')"><s>S</s></button>'+
+    '<label>Text <input type="color" value="#ff0000" onchange="fmtColor(\'foreColor\',this.value)"></label>'+
+    '<label>Back <input type="color" value="#ffff00" onchange="fmtColor(\'hiliteColor\',this.value)"></label>'+
+    '<button onclick="block(\'h1\')">H1</button>'+
+    '<button onclick="block(\'h2\')">H2</button>'+
+    '<button onclick="block(\'p\')">Text</button>'+
+    '<button onclick="fmt(\'insertUnorderedList\')">List</button>'+
+    '<button onclick="fmt(\'insertOrderedList\')">1. List</button>'+
+    '<button onclick="fmt(\'justifyLeft\')">Left</button>'+
+    '<button onclick="fmt(\'justifyCenter\')">Center</button>'+
+    '<button onclick="fmt(\'justifyRight\')">Right</button>'+
+    '<button onclick="fmt(\'undo\')">Undo</button>'+
+    '<button onclick="fmt(\'redo\')">Redo</button>');
+}
+function fmt(c){
+  document.execCommand(c);
+  var d=document.getElementById("doc");if(d)d.focus();
+}
+function fmtColor(cmd,color){
+  document.execCommand("styleWithCSS",false,true);
+  document.execCommand(cmd,false,color);
+  var d=document.getElementById("doc");if(d)d.focus();
+}
+function block(t){document.execCommand("formatBlock",false,t)}
+async function readWord(buf){
+  var f=await unzip(buf);
+  var d=new DOMParser().parseFromString(
+    dec.decode(f["word/document.xml"]),"text/xml");
+  var paras=Array.from(d.getElementsByTagName("w:p")).map(function(p){
+    return Array.from(p.getElementsByTagName("w:r")).map(function(r){
+      var t=esc(Array.from(r.getElementsByTagName("w:t"))
+        .map(function(x){return x.textContent}).join(""));
+      var colEl=r.getElementsByTagName("w:color")[0];
+      var shdEl=r.getElementsByTagName("w:shd")[0];
+      var color=colEl?colEl.getAttribute("w:val"):"";
+      var bg=shdEl?shdEl.getAttribute("w:fill"):"";
+      if(color||bg)t='<span style="'+
+        (color?"color:#"+color+";":"")+
+        (bg?"background:#"+bg+";":"")+'">'+t+'</span>';
+      if(r.getElementsByTagName("w:b").length)t="<b>"+t+"</b>";
+      if(r.getElementsByTagName("w:i").length)t="<i>"+t+"</i>";
+      if(r.getElementsByTagName("w:u").length)t="<u>"+t+"</u>";
+      return t;
+    }).join("");
+  });
+  view.innerHTML='<div id="doc" contenteditable="true">'+
+    paras.map(function(p){
+      return "<p>"+(p||"<br>")+"</p>"}).join("")+"</div>";
+  wordTools();
+}
+function runsFrom(node,b,i,u,color,bg){
+  var out="";
+  Array.from(node.childNodes).forEach(function(n){
+    if(n.nodeType===3){
+      if(!n.textContent)return;
+      var props=(b?"<w:b/>":"")+(i?"<w:i/>":"")+
+        (u?'<w:u w:val="single"/>':"")+
+        (color?'<w:color w:val="'+color+'"/>':"")+
+        (bg?'<w:shd w:fill="'+bg+'"/>':"");
+      out+="<w:r>"+(props?"<w:rPr>"+props+"</w:rPr>":"")+
+        '<w:t xml:space="preserve">'+esc(n.textContent)+"</w:t></w:r>";
+    }else if(n.nodeType===1){
+      var tag=n.tagName.toLowerCase();
+      function rgb(s){
+        var m=(s||"").match(/\d+/g);
+        return m?m.slice(0,3).map(function(x){
+          return (+x).toString(16).padStart(2,"0")
+        }).join("").toUpperCase():"";
+      }
+      out+=runsFrom(n,
+        b||tag==="b"||tag==="strong",
+        i||tag==="i"||tag==="em",
+        u||tag==="u",
+        rgb(n.style?n.style.color:"")||color,
+        rgb(n.style?n.style.backgroundColor:"")||bg);
+    }
+  });
+  return out;
+}
+function makeWord(){
+  var doc=document.getElementById("doc");
+  var blocks=doc.children.length?Array.from(doc.children):[doc];
+  var paras=blocks.map(function(b){
+    return "<w:p>"+runsFrom(b,false,false,false,"","")+"</w:p>"
+  }).join("");
+  return zip({
+    "[Content_Types].xml":'<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+    "_rels/.rels":'<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>',
+    "word/document.xml":'<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'+paras+'</w:body></w:document>'
+  });
+}
+
+/* ===== TXT / Markdown ===== */
+function readTXT(text){
+  view.innerHTML='<textarea id="txt"></textarea>';
+  document.getElementById("txt").value=text;setTools("");
+}
+function mdToHtml(md){
+  return esc(md)
+    .replace(/^```([\s\S]*?)^```/gm,"<pre>$1</pre>")
+    .replace(/^### (.*)$/gm,"<h3>$1</h3>")
+    .replace(/^## (.*)$/gm,"<h2>$1</h2>")
+    .replace(/^# (.*)$/gm,"<h1>$1</h1>")
+    .replace(/\*\*(.+?)\*\*/g,"<b>$1</b>")
+    .replace(/\*(.+?)\*/g,"<i>$1</i>")
+    .replace(/`([^`]+)`/g,"<code>$1</code>")
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g,'<a href="$2">$1</a>')
+    .replace(/^- (.*)$/gm,"<li>$1</li>")
+    .replace(/\n\n/g,"<br><br>").replace(/\n/g,"<br>");
+}
+function readMD(text){
+  view.innerHTML='<div id="mdwrap"><textarea id="txt"></textarea>'+
+    '<div id="preview"></div></div>';
+  var t=document.getElementById("txt");t.value=text;
+  function upd(){
+    document.getElementById("preview").innerHTML=mdToHtml(t.value);
+  }
+  t.addEventListener("input",upd);upd();
+  setTools(
+    '<button onclick="mdInsert(\'**\',\'**\')"><b>B</b></button>'+
+    '<button onclick="mdInsert(\'*\',\'*\')"><i>I</i></button>'+
+    '<button onclick="mdInsert(\'# \',\'\')">H1</button>'+
+    '<button onclick="mdInsert(\'## \',\'\')">H2</button>'+
+    '<button onclick="mdInsert(\'- \',\'\')">List</button>'+
+    '<button onclick="mdInsert(\'[\',\'](url)\')">Link</button>');
+}
+function mdInsert(a,b){
+  var t=document.getElementById("txt");
+  var s=t.selectionStart,e=t.selectionEnd;
+  t.setRangeText(a+t.value.slice(s,e)+b,s,e,"end");
+  t.dispatchEvent(new Event("input"));t.focus();
+}
+
+/* ===== PDF ===== */
+function makePDF(){
+  var lines=document.getElementById("doc").innerText
+    .split("\n").slice(0,45);
+  function rgb(h){
+    return [1,3,5].map(function(i){
+      return parseInt(h.slice(i,i+2),16)/255}).join(" ");
+  }
+  var content=rgb(pdfBg)+" rg 0 0 595 842 re f "+
+    rgb(pdfColor)+" rg BT /F1 14 Tf 50 800 Td 20 TL "+
+    lines.map(function(l){
+      return "("+l.replace(/\\/g,"\\\\")
+        .replace(/\(/g,"\\(").replace(/\)/g,"\\)")+") Tj T*"
+    }).join(" ")+" ET";
+  var objs=[
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    "<< /Length "+content.length+" >>\nstream\n"+content+"\nendstream",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+  var pdf="%PDF-1.4\n",offsets=[];
+  objs.forEach(function(o,i){
+    offsets.push(pdf.length);
+    pdf+=(i+1)+" 0 obj\n"+o+"\nendobj\n";
+  });
+  var xref=pdf.length;
+  pdf+="xref\n0 "+(objs.length+1)+"\n0000000000 65535 f \n"+
+    offsets.map(function(o){
+      return String(o).padStart(10,"0")+" 00000 n \n"}).join("")+
+    "trailer\n<< /Size "+(objs.length+1)+
+    " /Root 1 0 R >>\nstartxref\n"+xref+"\n%%EOF";
+  return new Blob([pdf],{type:"application/pdf"});
+}
+
+/* ===== UI ===== */
+function openFile(){
+  var i=document.createElement("input");i.type="file";
+  i.accept=".xlsx,.docx,.pdf,.md,.txt,.csv";
+  i.onchange=async function(){
+    var file=i.files[0];if(!file)return;
+    fileName=file.name;nameEl.textContent=file.name;fileHandle=null;
+    document.getElementById("nameInput").value=
+      file.name.replace(/\.[^.]+$/,"");
+    var ext=file.name.split(".").pop().toLowerCase();mode=ext;
+    try{
+      if(ext==="xlsx")await readExcel(await file.arrayBuffer());
+      else if(ext==="docx")await readWord(await file.arrayBuffer());
+      else if(ext==="pdf"){setTools("");
+        view.innerHTML='<iframe src="'+
+          URL.createObjectURL(file)+'"></iframe>'}
+      else if(ext==="csv")readCSV(await file.text());
+      else if(ext==="md")readMD(await file.text());
+      else readTXT(await file.text());
+    }catch(e){
+      view.innerHTML='<div id="msg">Error: '+esc(e)+"</div>";
+    }
+  };
+  i.click();
+}
+function newFile(type){
+  mode=type;
+  var asked=document.getElementById("nameInput").value;
+  var clean=asked.trim().replace(/\.[^.]+$/,"")||"untitled";
+  fileName=clean+"."+mode;
+  nameEl.textContent=fileName;fileHandle=null;
+  rowsN=25;colsN=10;
+  if(mode==="xlsx"||mode==="csv")renderTable({});
+  else if(mode==="docx"){
+    view.innerHTML='<div id="doc" contenteditable="true">'+
+      "<h1>Title</h1><p>Write here...</p></div>";
+    wordTools();
+  }
+  else if(mode==="pdf"){
+    mode="pdf-new";
+    view.innerHTML='<div id="doc" contenteditable="true">'+
+      "<p>Write here, then Save as PDF</p></div>";
+    setTools(
+      '<label>Text <input type="color" value="#000000" onchange="pdfColor=this.value"></label>'+
+      '<label>Back <input type="color" value="#ffffff" onchange="pdfBg=this.value"></label>');
+  }
+  else if(mode==="md")readMD("# Title\n\nWrite **here**...");
+  else readTXT("");
+}
+function renameFile(){
+  if(!mode)return;
+  var ext=fileName.split(".").pop();
+  var clean=document.getElementById("nameInput").value
+    .trim().replace(/\.[^.]+$/,"");
+  if(!clean)return;
+  fileName=clean+"."+ext;
+  nameEl.textContent=fileName;
+  fileHandle=null;
+}
+async function saveFile(saveAs){
+  if(!mode||mode==="pdf"){
+    alert("PDF is read only. Create New PDF to make one.");return;
+  }
+  var blob;
+  if(mode==="xlsx")blob=makeExcel();
+  else if(mode==="csv")blob=makeCSV();
+  else if(mode==="docx")blob=makeWord();
+  else if(mode==="pdf-new")blob=makePDF();
+  else blob=new Blob([document.getElementById("txt").value],
+    {type:"text/plain"});
+  if(window.showSaveFilePicker){
+    if(saveAs||!fileHandle)
+      fileHandle=await showSaveFilePicker({suggestedName:fileName});
+    var w=await fileHandle.createWritable();
+    await w.write(blob);await w.close();
+    fileName=fileHandle.name;
+    nameEl.textContent=fileName+" - saved";
+  }else{
+    var a=document.createElement("a");
+    a.href=URL.createObjectURL(blob);
+    a.download=fileName;a.click();
+  }
+}
+document.addEventListener("keydown",function(e){
+  if(e.ctrlKey&&e.key==="s"){e.preventDefault();saveFile(e.shiftKey)}
+  if(e.ctrlKey&&e.key==="o"){e.preventDefault();openFile()}
+  if(e.key==="F2"){e.preventDefault();renameFile()}
+});
+</script>
+</body>
+</html>
